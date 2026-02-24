@@ -4,7 +4,7 @@ use std::{
 
 pub struct ThreadPool {
     minions: Vec<Minion>,
-    sender: mpsc::Sender<Job>
+    sender: Option<mpsc::Sender<Job>>
 }
 
 impl ThreadPool {
@@ -19,34 +19,56 @@ impl ThreadPool {
             minions.push(Minion::new(id, Arc::clone(&receiver)));
         }
 
-        ThreadPool { minions, sender }
+        ThreadPool { minions, sender: Some(sender) }
     }
 
     pub fn execute<F>(&self, f: F) where F: FnOnce() + Send + 'static, {
         let job = Box::new(f);
-        self.sender.send(job).unwrap();
+        self.sender
+            .as_ref()
+            .unwrap()
+            .send(job)
+            .unwrap();
+    }
+}
+
+impl Drop for ThreadPool {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+
+        for minion in &mut self.minions {
+            println!("Minion {} dropped", minion.id);
+            
+            if let Some(thread) = minion.thread.take() {
+                thread.join().unwrap();
+            }
+        }
     }
 }
 
 struct Minion {
     id: usize,
-    thread: thread::JoinHandle<()>
+    thread: Option<thread::JoinHandle<()>>
 }
 
 impl Minion {
     fn new(id: usize, receiver: Arc<Mutex<mpsc::Receiver<Job>>>) -> Minion {
         let thread = thread::spawn(move ||loop {
-            let job = receiver
-                .lock()
-                .unwrap()
-                .recv()
-                .unwrap();
+            let message = receiver.lock().unwrap().recv();
 
-            println!("Minion {id} got a job; executing.");
-            job();
+            match message {
+                Ok(job) => {
+                    println!("Minion {id} got a job; executing.");
+                    job();
+                }
+                Err(_) => {
+                    println!("Minion {} dropped", id);
+                    break;
+                }
+            }
         });
 
-        Minion {id, thread}
+        Minion {id, thread: Some(thread)}
     }
 }
 
